@@ -1,6 +1,7 @@
 package com.b2studio.videoeditor
 
 import android.net.Uri
+import android.Manifest
 import android.os.Bundle
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
@@ -27,6 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +40,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.UUID
+import java.text.DateFormat
+import java.util.Date
 
 private val Black = Color(0xFF08080B)
 private val Panel = Color(0xFF15151C)
@@ -43,6 +50,10 @@ private val Panel2 = Color(0xFF20202A)
 private val Purple = Color(0xFF9B5CFF)
 private val Muted = Color(0xFF9696A5)
 private val White = Color(0xFFF7F5FA)
+
+private fun persistReadPermission(context: android.content.Context, uri: Uri) {
+    runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,11 +66,13 @@ class MainActivity : ComponentActivity() {
 fun B2StudioApp() {
     var page by remember { mutableStateOf("Home") }
     var selectedVideo by remember { mutableStateOf<Uri?>(null) }
+    var editingProjectId by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             selectedVideo = uri
+            editingProjectId = UUID.randomUUID().toString()
             page = "Editor"
         }
     }
@@ -77,7 +90,8 @@ fun B2StudioApp() {
             if (page == "Editor") {
                 EditorScreen(
                     videoUri = selectedVideo,
-                    onBack = { page = "Home" },
+                    projectId = editingProjectId ?: UUID.randomUUID().toString(),
+                    onBack = { page = "Home"; selectedVideo = null; editingProjectId = null },
                     onPickVideo = {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                     }
@@ -88,7 +102,8 @@ fun B2StudioApp() {
                     onPageChange = { page = it },
                     onNewProject = {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                    }
+                    },
+                    onOpenProject = { id -> editingProjectId = id; selectedVideo = null; page = "Editor" }
                 )
             }
         }
@@ -96,7 +111,7 @@ fun B2StudioApp() {
 }
 
 @Composable
-fun MainShell(page: String, onPageChange: (String) -> Unit, onNewProject: () -> Unit) {
+fun MainShell(page: String, onPageChange: (String) -> Unit, onNewProject: () -> Unit, onOpenProject: (String) -> Unit) {
     Scaffold(
         containerColor = Black,
         bottomBar = {
@@ -127,8 +142,8 @@ fun MainShell(page: String, onPageChange: (String) -> Unit, onNewProject: () -> 
         }
     ) { padding ->
         when (page) {
-            "Home" -> HomeScreen(Modifier.padding(padding), onNewProject)
-            "Projects" -> ProjectsScreen(Modifier.padding(padding), onNewProject)
+            "Home" -> HomeScreen(Modifier.padding(padding), onNewProject, onOpenProject)
+            "Projects" -> ProjectsScreen(Modifier.padding(padding), onNewProject, onOpenProject)
             "Templates" -> SimpleListScreen(Modifier.padding(padding), "Templates", "Creative starting points", listOf("Cinematic Intro", "Travel Reel", "Beat Sync", "Birthday Story"))
             else -> ProfileScreen(Modifier.padding(padding))
         }
@@ -136,7 +151,10 @@ fun MainShell(page: String, onPageChange: (String) -> Unit, onNewProject: () -> 
 }
 
 @Composable
-fun HomeScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit) {
+fun HomeScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit, onOpenProject: (String) -> Unit) {
+    val context = LocalContext.current
+    var recent by remember { mutableStateOf(ProjectStore.all(context).take(3)) }
+    LaunchedEffect(Unit) { recent = ProjectStore.all(context).take(3) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 20.dp),
         contentPadding = PaddingValues(top = 24.dp, bottom = 24.dp),
@@ -191,12 +209,21 @@ fun HomeScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit) {
             }
         }
         item { SectionTitle("Recent projects", "See all") }
-        item {
-            EmptyProjectCard(onNewProject)
+        if (recent.isEmpty()) item { EmptyProjectCard(onNewProject) }
+        items(recent, key = { it.id }) { project ->
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Panel).clickable { onOpenProject(project.id) }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Movie, null, tint = Purple)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(project.name, color = White, fontWeight = FontWeight.Medium)
+                    Text("Draft", color = Muted, fontSize = 11.sp)
+                }
+                Icon(Icons.Default.ChevronRight, null, tint = Muted)
+            }
         }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                InfoTile("1080p", "Export quality", Modifier.weight(1f))
+                InfoTile("Up to 2K", "Export quality", Modifier.weight(1f))
                 InfoTile("Multi-track", "Editing timeline", Modifier.weight(1f))
             }
         }
@@ -246,11 +273,19 @@ fun InfoTile(title: String, subtitle: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ProjectsScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit) {
+fun ProjectsScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit, onOpenProject: (String) -> Unit) {
+    val context = LocalContext.current
+    var records by remember { mutableStateOf(ProjectStore.all(context)) }
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("All") }
+    var renameTarget by remember { mutableStateOf<ProjectRecord?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { records = ProjectStore.all(context) }
+    val visible = records.filter { it.name.contains(query, ignoreCase = true) && when (filter) { "Drafts" -> !it.exported; "Exported" -> it.exported; else -> true } }
     Column(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         Text("Projects", color = White, fontSize = 27.sp, fontWeight = FontWeight.Bold)
         OutlinedTextField(
-            value = "", onValueChange = {}, readOnly = true,
+            value = query, onValueChange = { query = it },
             placeholder = { Text("Search projects", color = Muted) },
             leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) },
             modifier = Modifier.fillMaxWidth(),
@@ -261,14 +296,40 @@ fun ProjectsScreen(modifier: Modifier = Modifier, onNewProject: () -> Unit) {
             )
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("All", "Drafts", "Exported").forEachIndexed { i, text ->
-                Surface(color = if (i == 0) Purple.copy(alpha = .2f) else Panel, shape = CircleShape) {
-                    Text(text, color = if (i == 0) Purple else Muted, modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp), fontSize = 12.sp)
+            listOf("All", "Drafts", "Exported").forEach { item ->
+                Surface(color = if (filter == item) Purple.copy(alpha = .2f) else Panel, shape = CircleShape, modifier = Modifier.clickable { filter = item }) {
+                    Text(item, color = if (filter == item) Purple else Muted, modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp), fontSize = 12.sp)
                 }
             }
         }
-        EmptyProjectCard(onNewProject)
+        if (visible.isEmpty()) EmptyProjectCard(onNewProject) else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(visible, key = { it.id }) { project ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(Panel).clickable { onOpenProject(project.id) }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Movie, null, tint = Purple, modifier = Modifier.size(34.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(project.name, color = White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text("${if (project.exported) "Exported" else "Draft"} • ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(project.updatedAt))}", color = Muted, fontSize = 11.sp)
+                        }
+                        var menuOpen by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, null, tint = White) }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(text = { Text("Open") }, onClick = { menuOpen = false; onOpenProject(project.id) })
+                                DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; renameTarget = project; renameText = project.name })
+                                DropdownMenuItem(text = { Text("Delete") }, onClick = { menuOpen = false; ProjectStore.delete(context, project.id); records = ProjectStore.all(context) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    if (renameTarget != null) AlertDialog(onDismissRequest = { renameTarget = null }, title = { Text("Rename project") },
+        text = { OutlinedTextField(value = renameText, onValueChange = { renameText = it }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { ProjectStore.rename(context, renameTarget!!.id, renameText); records = ProjectStore.all(context); renameTarget = null }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } })
 }
 
 @Composable
@@ -304,13 +365,18 @@ fun ProfileScreen(modifier: Modifier) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
+fun EditorScreen(videoUri: Uri?, projectId: String, onBack: () -> Unit, onPickVideo: () -> Unit) {
     val video = rememberVideoState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var projectName by remember(projectId) { mutableStateOf(ProjectStore.get(context, projectId)?.name ?: "New project") }
+    var renameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember(projectId) { mutableStateOf(projectName) }
     var zoom by remember { mutableStateOf(1f) }
     fun importClip(uri: Uri) {
+        persistReadPermission(context, uri)
         scope.launch {
             val length = withContext(Dispatchers.IO) { videoLength(context, uri) }
             if (length > 0) video.addClip(uri, length)
@@ -321,47 +387,265 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
         if (uri != null) importClip(uri)
     }
     val addClip = { adder.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+    var sheet by remember { mutableStateOf<String?>(null) }
     var typing by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf<String?>(null) }
+    var reversing by remember { mutableStateOf<Int?>(null) }
+    var captionDialog by remember { mutableStateOf(false) }
+    var captionBusy by remember { mutableStateOf(false) }
+    var captionStatus by remember { mutableStateOf("") }
+    var captionLanguage by remember { mutableStateOf(captionLanguages.first()) }
+    var editingCaptionId by remember { mutableStateOf<Long?>(null) }
+    fun reverse() {
+        val clip = video.clips.getOrNull(video.currentIndex) ?: return
+        if (reversing != null) return
+        video.player.pause()
+        reversing = 0
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) { reverseVideo(context, clip) { reversing = it } }
+                val uri = Uri.fromFile(file)
+                video.replaceClip(clip, uri, withContext(Dispatchers.IO) { videoLength(context, uri) })
+            } catch (e: Exception) {
+                Toast.makeText(context, "Reverse nahi hua: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+            reversing = null
+        }
+    }
+    reversing?.let { done ->
+        AlertDialog(onDismissRequest = {}, title = { Text("Reverse ho raha hai $done%") },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {})
+    }
     var input by remember { mutableStateOf("") }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) video.addLayer(LayerType.Photo, uri = uri)
+        if (uri != null) {
+            persistReadPermission(context, uri)
+            scope.launch {
+            val ratio = withContext(Dispatchers.IO) { photo(context, uri)?.let { it.width.toFloat() / it.height } }
+            if (ratio != null) video.addMedia(LayerType.Photo, uri, ratio)
+            else Toast.makeText(context, "Photo open nahi hui", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val overlayPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            persistReadPermission(context, uri)
+            scope.launch {
+            val (length, ratio) = withContext(Dispatchers.IO) { videoLength(context, uri) to videoRatio(context, uri) }
+            if (length > 0) video.addMedia(LayerType.Video, uri, ratio, length)
+            else Toast.makeText(context, "Video open nahi hua", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
     val musicPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) video.setMusicTrack(uri)
+        if (uri != null) { persistReadPermission(context, uri); video.setMusicTrack(uri) }
+    }
+    suspend fun generateCaptions() {
+        if (video.clips.isEmpty()) {
+            Toast.makeText(context, "Pehle video add karo", Toast.LENGTH_SHORT).show()
+            return
+        }
+        captionBusy = true
+        captionStatus = "Video ki audio decode ho rahi hai..."
+        try {
+            var offset = 0L
+            var totalAdded = 0
+            video.clips.forEachIndexed { index, clip ->
+                captionStatus = "Clip ${index + 1}/${video.clips.size} ki audio transcribe ho rahi hai..."
+                val transcript = kotlinx.coroutines.withTimeout(8 * 60 * 1000L) {
+                    transcribeVideoAudio(context, clip.uri, captionLanguage, clip.start, clip.end, clip.length, clip.speed)
+                }
+                transcript.words.forEach { word ->
+                    video.addCaption(word.text, offset + word.startMs, offset + word.endMs)
+                }
+                totalAdded += transcript.words.size
+                if (!transcript.hasSourceWordTiming) captionStatus = "Clip ${index + 1}: provider ne word timestamps nahi diye; word timings estimated hain."
+                offset += clip.length
+            }
+            if (totalAdded == 0) throw IllegalStateException("Speech recognizer ne captions nahi diye.")
+            captionStatus = "$totalAdded captions add ho gaye. Text layer select karke edit/style kar sakte ho."
+            Toast.makeText(context, captionStatus, Toast.LENGTH_LONG).show()
+            captionDialog = false
+        } catch (e: Exception) {
+            captionStatus = e.message ?: "Auto captions generate nahi hue."
+        } finally {
+            captionBusy = false
+        }
+    }
+    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scope.launch { generateCaptions() }
+        else captionStatus = "Speech recognition permission allow karni hogi."
+    }
+    fun requestAutoCaptions() {
+        if (android.os.Build.VERSION.SDK_INT < 33) {
+            captionStatus = "Direct video transcription ke liye Android 13+ chahiye."
+            captionDialog = true
+        } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+        } else scope.launch { generateCaptions() }
     }
     val addPhoto = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+    if (renameDialog) AlertDialog(onDismissRequest = { renameDialog = false }, title = { Text("Project name") },
+        text = { OutlinedTextField(value = renameInput, onValueChange = { renameInput = it }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { projectName = renameInput.trim().ifBlank { "New project" }; ProjectStore.save(context, projectId, projectName, video.projectJson()); renameDialog = false }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = { renameDialog = false }) { Text("Cancel") } })
     if (typing) {
         AlertDialog(
-            onDismissRequest = { typing = false },
-            title = { Text("Text likho") },
-            text = { OutlinedTextField(value = input, onValueChange = { input = it }) },
+            onDismissRequest = { typing = false; editingCaptionId = null },
+            title = { Text(if (editingCaptionId != null) "Caption edit karo" else "Text likho") },
+            text = { OutlinedTextField(value = input, onValueChange = { input = it }, singleLine = true) },
             confirmButton = {
                 TextButton(onClick = {
-                    if (input.isNotBlank()) video.addLayer(LayerType.Text, input.trim())
+                    if (input.isNotBlank()) {
+                        val editingId = editingCaptionId
+                        if (editingId != null) video.updateLayerText(editingId, input.trim())
+                        else video.addLayer(LayerType.Text, input.trim())
+                        sheet = "Text style"
+                    }
+                    editingCaptionId = null
                     input = ""
                     typing = false
-                }) { Text("Add") }
+                }) { Text(if (editingCaptionId != null) "Save" else "Add") }
             },
-            dismissButton = { TextButton(onClick = { typing = false }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { typing = false; editingCaptionId = null }) { Text("Cancel") } }
         )
     }
+    if (captionDialog) {
+        var languageMenu by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!captionBusy) captionDialog = false },
+            title = { Text("Real Auto Captions") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Video ki actual audio ko speech recognizer se text mein convert karega.", fontSize = 13.sp)
+                    ExposedDropdownMenuBox(expanded = languageMenu, onExpandedChange = { languageMenu = !languageMenu }) {
+                        OutlinedTextField(
+                            value = captionLanguage.label, onValueChange = {}, readOnly = true,
+                            label = { Text("Speech language") }, trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = languageMenu) },
+                            modifier = Modifier.menuAnchor().fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(expanded = languageMenu, onDismissRequest = { languageMenu = false }) {
+                            captionLanguages.forEach { lang ->
+                                DropdownMenuItem(text = { Text(lang.label) }, onClick = { captionLanguage = lang; languageMenu = false })
+                            }
+                        }
+                    }
+                    Text("Word-by-word captions banenge. Android 14+ par provider word timestamps de to timing audio-based hogi; warna approximate timing rahegi. Hinglish mode Hindi + English auto-switch request karta hai, lekin provider aur downloaded language models par depend karta hai. Kuch providers file audio reject karke mic fallback kar sakte hain.", color = Muted, fontSize = 11.sp)
+                    if (captionBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (captionStatus.isNotBlank()) Text(captionStatus, color = if (captionStatus.contains("nahi") || captionStatus.contains("chahiye")) Color(0xFFFFB86B) else Muted, fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !captionBusy, onClick = { requestAutoCaptions() }) { Text(if (captionBusy) "Working..." else "Generate") }
+            },
+            dismissButton = { TextButton(enabled = !captionBusy, onClick = { captionDialog = false }) { Text("Close") } }
+        )
+    }
+    var exporter by remember { mutableStateOf<androidx.media3.transformer.Transformer?>(null) }
+    var percent by remember { mutableStateOf(0) }
+    var choosing by remember { mutableStateOf(false) }
+    if (choosing) {
+        ExportDialog(video.duration, onClose = { choosing = false }) { settings ->
+            choosing = false
+            percent = 0
+            try {
+                exporter = exportVideo(context, video, settings) { message ->
+                    exporter = null
+                    if (message?.startsWith("Saved:") == true) ProjectStore.markExported(context, projectId)
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(context, "Export error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    sheet?.let { EditorSheet(it, video) { sheet = null } }
+    exporter?.let { running ->
+        LaunchedEffect(running) {
+            val holder = androidx.media3.transformer.ProgressHolder()
+            while (true) {
+                running.getProgress(holder)
+                percent = holder.progress
+                kotlinx.coroutines.delay(300)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Export ho raha hai $percent%") },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            confirmButton = { TextButton(onClick = { running.cancel(); exporter = null }) { Text("Cancel") } }
+        )
+    }
+    LaunchedEffect(projectId) {
+        val saved = ProjectStore.get(context, projectId)
+        if (saved != null) {
+            projectName = saved.name
+            runCatching { video.restoreProjectJson(saved.payload) }.onFailure {
+                Toast.makeText(context, "Draft restore nahi hua: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     LaunchedEffect(videoUri) { videoUri?.let { importClip(it) } }
+    DisposableEffect(projectId) {
+        onDispose { if (video.clips.isNotEmpty() || video.layers.isNotEmpty()) ProjectStore.save(context, projectId, projectName, video.projectJson()) }
+    }
+    LaunchedEffect(projectId, video.clips, video.layers, video.music, video.ratio, video.muted, video.videoVolume, video.musicVolume, video.fadeInMs, video.fadeOutMs, video.position, video.isPlaying) {
+        kotlinx.coroutines.delay(1200)
+        if (!video.isPlaying && (video.clips.isNotEmpty() || video.layers.isNotEmpty())) {
+            ProjectStore.save(context, projectId, projectName, video.projectJson())
+        }
+    }
+    menu?.let { name ->
+        val layer = video.layers.find { it.id == video.selectedLayer }
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (name == "Text") {
+            items += "+ Naya text" to { typing = true }
+            if (layer?.type == LayerType.Text) items += "Font, color aur effect" to { sheet = "Text style" }
+        }
+        if (name == "Audio") {
+            items += "+ Music jodo" to { musicPicker.launch("audio/*") }
+            if (video.music != null) items += "Music hatao" to { video.setMusicTrack(null) }
+            items += (if (video.muted) "Video ki awaaz chalu karo" else "Video ki awaaz band karo") to { video.toggleMute() }
+        }
+        if (name == "Overlay") {
+            items += "+ Video jodo" to { overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+            items += "+ Photo jodo" to { addPhoto() }
+            if (layer?.type == LayerType.Photo || layer?.type == LayerType.Video) {
+                items += "Crop" to { sheet = "Crop" }
+                items += "Filter" to { sheet = "Layer filter" }
+            }
+            if (layer?.type == LayerType.Video) items += "Overlay sound on/off" to { video.toggleLayerSound() }
+        }
+        val mine = if (name == "Text") layer?.type == LayerType.Text else layer?.type == LayerType.Photo || layer?.type == LayerType.Video
+        if (name != "Audio" && mine) {
+            items += "Time: kab se kab tak" to { sheet = "Time" }
+            items += "Bada karo" to { video.resizeLayer(1.2f) }
+            items += "Chhota karo" to { video.resizeLayer(1 / 1.2f) }
+            items += "Delete" to { video.deleteLayer() }
+        }
+        ToolMenu(name, items) { menu = null }
+    }
     fun cut(ok: Boolean) {
         if (!ok) Toast.makeText(context, "Playhead ko clip ke beech mein rakho", Toast.LENGTH_SHORT).show()
     }
     BackHandler(onBack = onBack)
     var selectedTool by remember { mutableStateOf("Edit") }
-    val tools = listOf("Edit", "Audio", "Text", "Stickers", "Overlay", "Effects", "Filters", "Canvas")
+    val tools = listOf("Edit", "Audio", "Text", "Captions", "Stickers", "Overlay", "Effects", "Filters", "Canvas")
     Column(Modifier.fillMaxSize().background(Black)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = White) }
             Column(Modifier.weight(1f)) {
-                Text("New project", color = White, fontWeight = FontWeight.SemiBold)
-                Text("Draft • ${video.ratio.label}", color = Muted, fontSize = 11.sp)
+                Text(projectName, color = White, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.clickable { renameInput = projectName; renameDialog = true })
+                Text("Auto-saved draft • ${video.ratio.label}", color = Muted, fontSize = 11.sp)
             }
             IconButton(onClick = { video.undo() }, enabled = video.canUndo) { Icon(Icons.Default.Undo, null, tint = if (video.canUndo) White else Muted) }
             IconButton(onClick = { video.redo() }, enabled = video.canRedo) { Icon(Icons.Default.Redo, null, tint = if (video.canRedo) White else Muted) }
-            Button(onClick = {}, colors = ButtonDefaults.buttonColors(containerColor = Purple), contentPadding = PaddingValues(horizontal = 14.dp)) {
+            Button(onClick = {
+                if (video.clips.isNotEmpty()) {
+                    video.player.pause()
+                    choosing = true
+                }
+            }, colors = ButtonDefaults.buttonColors(containerColor = Purple), contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Text("Export", color = White, fontSize = 12.sp)
             }
         }
@@ -403,6 +687,7 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                             "Trim end" to { cut(video.trimEnd()) },
                             "Delete" to { video.delete() },
                             "Speed ${speed}x" to { video.nextSpeed() },
+                            "Reverse" to { reverse() },
                             "+ Clip" to { addClip() }
                         ).forEach { (label, action) ->
                             Text(label, color = Purple, fontSize = 11.sp, modifier = Modifier.clickable { action() })
@@ -413,23 +698,38 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                     fun option(label: String, selected: Boolean, action: () -> Unit) {
                         Text(label, color = if (selected) Purple else White, fontSize = 11.sp, modifier = Modifier.clickable { action() })
                     }
-                    if (selectedTool == "Filters" && clip != null) {
-                        VideoFilter.values().forEach { option(it.label, clip.filter == it) { video.setFilter(it) } }
-                    }
-                    if (selectedTool == "Effects" && clip != null) {
-                        VideoEffect.values().forEach { option(it.label, clip.effect == it) { video.setEffect(it) } }
+                    if (selectedTool in listOf("Filters", "Effects", "Stickers") && clip != null) {
+                        option("Open $selectedTool ▲", true) { sheet = selectedTool }
                     }
                     if (selectedTool == "Canvas") {
                         CanvasRatio.values().forEach { option(it.label, video.ratio == it) { video.ratio = it } }
                     }
                     if (video.clips.isNotEmpty()) {
                         if (selectedTool == "Text") option("+ Text", false) { typing = true }
-                        if (selectedTool == "Stickers") stickers.forEach { option(it, false) { video.addLayer(LayerType.Sticker, it) } }
-                        if (selectedTool == "Overlay") option("+ Photo", false) { addPhoto() }
+                        if (selectedTool == "Overlay") {
+                            option("+ Video", true) { overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+                            option("+ Photo", true) { addPhoto() }
+                            val type = video.layers.find { it.id == video.selectedLayer }?.type
+                            if (type == LayerType.Video) {
+                                val off = video.layers.find { it.id == video.selectedLayer }?.muted == true
+                                option(if (off) "Overlay sound: Off" else "Overlay sound: On", off) { video.toggleLayerSound() }
+                            }
+                            if (type == LayerType.Photo || type == LayerType.Video) {
+                                option("Crop", false) { sheet = "Crop" }
+                                option("Filter", false) { sheet = "Layer filter" }
+                            }
+                        }
                         if (selectedTool in listOf("Text", "Stickers", "Overlay") && video.selectedLayer != null) {
                             option("Bigger", false) { video.resizeLayer(1.2f) }
                             option("Smaller", false) { video.resizeLayer(1 / 1.2f) }
-                            if (selectedTool == "Text") option("Color", false) { video.nextColor() }
+                            if (video.layers.find { it.id == video.selectedLayer }?.type == LayerType.Text) {
+                                option("Edit caption/text", true) {
+                                    val layer = video.layers.find { it.id == video.selectedLayer }
+                                    if (layer != null) { editingCaptionId = layer.id; input = layer.text; typing = true }
+                                }
+                                option("Style (Font/Color)", true) { sheet = "Text style" }
+                            }
+                            option("Time", false) { sheet = "Time" }
                             option("Delete", false) { video.deleteLayer() }
                         }
                         if (selectedTool == "Audio") {
@@ -442,6 +742,31 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                 Row {
                     Icon(Icons.Default.Remove, "Zoom out", tint = Muted, modifier = Modifier.clickable { zoom = (zoom / 2).coerceAtLeast(1f) })
                     Icon(Icons.Default.Add, "Zoom in", tint = Muted, modifier = Modifier.clickable { zoom = (zoom * 2).coerceAtMost(8f) })
+                }
+            }
+            if (selectedTool == "Audio") {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Black).padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Video volume", color = White, fontSize = 11.sp, modifier = Modifier.width(104.dp))
+                        Slider(value = video.videoVolume, onValueChange = video::setVideoVolume, valueRange = 0f..1f, modifier = Modifier.weight(1f))
+                        Text("${(video.videoVolume * 100).toInt()}%", color = Muted, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Music volume", color = White, fontSize = 11.sp, modifier = Modifier.width(104.dp))
+                        Slider(value = video.musicVolume, onValueChange = video::setMusicVolume, valueRange = 0f..1f, modifier = Modifier.weight(1f), enabled = video.music != null)
+                        Text("${(video.musicVolume * 100).toInt()}%", color = Muted, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Fade in", color = White, fontSize = 11.sp, modifier = Modifier.width(104.dp))
+                        Slider(value = video.fadeInMs.toFloat(), onValueChange = { video.setFadeIn(it.toLong()) }, valueRange = 0f..10_000f, steps = 9, modifier = Modifier.weight(1f))
+                        Text("${video.fadeInMs / 1000f}s", color = Muted, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Fade out", color = White, fontSize = 11.sp, modifier = Modifier.width(104.dp))
+                        Slider(value = video.fadeOutMs.toFloat(), onValueChange = { video.setFadeOut(it.toLong()) }, valueRange = 0f..10_000f, steps = 9, modifier = Modifier.weight(1f))
+                        Text("${video.fadeOutMs / 1000f}s", color = Muted, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                    }
+                    Text("Fade in/out video aur background music dono par apply hota hai.", color = Muted, fontSize = 9.sp)
                 }
             }
             Box(Modifier.fillMaxWidth().height(74.dp).clip(RoundedCornerShape(10.dp)).background(Black).clickable(enabled = video.clips.isEmpty()) { addClip() }, contentAlignment = Alignment.Center) {
@@ -462,7 +787,7 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                         when (track) {
                             "Text" -> typing = true
                             "Audio" -> musicPicker.launch("audio/*")
-                            else -> addPhoto()
+                            else -> {}
                         }
                     }, contentAlignment = Alignment.CenterStart) {
                         val count = when (track) {
@@ -480,7 +805,7 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                 Column(
                     Modifier.width(70.dp).clip(RoundedCornerShape(10.dp))
                         .background(if (selectedTool == tool) Purple.copy(alpha = .16f) else Color.Transparent)
-                        .clickable { selectedTool = tool }.padding(vertical = 8.dp),
+                        .clickable { selectedTool = tool; if (tool == "Captions" && video.clips.isNotEmpty()) { captionStatus = ""; captionDialog = true }; if (video.clips.isNotEmpty() && tool in listOf("Filters", "Effects", "Stickers")) sheet = tool; if (video.clips.isNotEmpty() && tool in listOf("Text", "Audio", "Overlay")) menu = tool }.padding(vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -488,6 +813,7 @@ fun EditorScreen(videoUri: Uri?, onBack: () -> Unit, onPickVideo: () -> Unit) {
                         when (tool) {
                             "Audio" -> Icons.Default.MusicNote
                             "Text" -> Icons.Default.TextFields
+                            "Captions" -> Icons.Default.Subtitles
                             "Stickers" -> Icons.Default.EmojiEmotions
                             "Overlay" -> Icons.Default.Layers
                             "Effects" -> Icons.Default.AutoAwesome

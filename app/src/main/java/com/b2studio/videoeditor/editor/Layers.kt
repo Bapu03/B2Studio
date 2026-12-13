@@ -12,28 +12,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 
-enum class LayerType { Text, Sticker, Photo }
+enum class LayerType { Text, Sticker, Photo, Video }
 
 // x, y: -1 (left/top) se 1 (right/bottom)
 data class Layer(
     val id: Long, val type: LayerType, val text: String = "", val uri: Uri? = null,
-    val x: Float = 0f, val y: Float = 0f, val scale: Float = 1f, val color: Color = Color.White
+    val x: Float = 0f, val y: Float = 0f, val scale: Float = 1f, val color: Color = Color.White,
+    val start: Long = 0L, val end: Long = Long.MAX_VALUE,
+    val aspect: Float = 1f, val length: Long = 0L, val filter: VideoFilter = VideoFilter.Original,
+    val muted: Boolean = false, val font: Int = 0, val effect: TextEffect = TextEffect.None,
+    val cropLeft: Float = 0f, val cropTop: Float = 0f, val cropRight: Float = 0f, val cropBottom: Float = 0f
 )
 
-val stickers = listOf("😀", "😂", "😍", "🔥", "❤️", "⭐", "👍", "🎉")
-val textColors = listOf(Color.White, Color.Yellow, Color.Red, Color.Cyan, Color.Black)
 
 @Composable
 fun LayersView(video: VideoState, modifier: Modifier = Modifier) {
     BoxWithConstraints(modifier.clipToBounds()) {
         val w = constraints.maxWidth.toFloat()
         val h = constraints.maxHeight.toFloat()
-        video.layers.forEach { layer ->
+        video.previewWidth = w / LocalDensity.current.density
+        video.layers.filter { video.position >= it.start && video.position <= it.end }.forEach { layer ->
             key(layer.id) {
                 Box(
                     Modifier.align(BiasAlignment(layer.x, layer.y))
@@ -50,9 +52,9 @@ fun LayersView(video: VideoState, modifier: Modifier = Modifier) {
                         }
                 ) {
                     when (layer.type) {
-                        LayerType.Photo -> AsyncImage(layer.uri, null, Modifier.size((90 * layer.scale).dp))
+                        LayerType.Photo, LayerType.Video -> MediaLayer(layer, video)
                         LayerType.Sticker -> Text(layer.text, fontSize = (36 * layer.scale).sp)
-                        LayerType.Text -> Text(layer.text, color = layer.color, fontWeight = FontWeight.Bold, fontSize = (20 * layer.scale).sp)
+                        LayerType.Text -> StyledText(layer)
                     }
                 }
             }

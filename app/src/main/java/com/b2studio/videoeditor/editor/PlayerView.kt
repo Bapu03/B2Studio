@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +19,10 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -37,6 +41,8 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.media3.common.VideoSize
 import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class Clip(val uri: Uri, val start: Long, val end: Long, val speed: Float = 1f,
     val filter: VideoFilter = VideoFilter.Original, val effect: VideoEffect = VideoEffect.None) {
@@ -53,12 +59,43 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
         private set
     var muted by mutableStateOf(false)
         private set
+    var videoVolume by mutableFloatStateOf(1f)
+        private set
+    var musicVolume by mutableFloatStateOf(0.8f)
+        private set
+    var fadeInMs by mutableLongStateOf(0L)
+        private set
+    var fadeOutMs by mutableLongStateOf(0L)
+        private set
     private var nextId = 0L
     var clips by mutableStateOf(listOf<Clip>())
         private set
     var isPlaying by mutableStateOf(false)
     var position by mutableLongStateOf(0L)
     var ratio by mutableStateOf(CanvasRatio.Portrait)
+    var previewWidth = 200f
+    fun addMedia(type: LayerType, uri: Uri, aspect: Float, length: Long = 0L) {
+        checkpoint()
+        val start = if (type == LayerType.Video) position.coerceAtMost((duration - 100).coerceAtLeast(0)) else 0L
+        val end = if (type == LayerType.Video) start + length else Long.MAX_VALUE
+        val layer = Layer(nextId++, type, uri = uri, aspect = aspect, length = length, start = start, end = end)
+        layers = layers + layer
+        selectedLayer = layer.id
+    }
+    fun toggleLayerSound() = changeSelected { it.copy(muted = !it.muted) }
+    fun setFont(font: Int) = changeSelected { it.copy(font = font) }
+    fun setTextColor(color: Color) = changeSelected { it.copy(color = color) }
+    fun setTextEffect(effect: TextEffect) = changeSelected { it.copy(effect = effect) }
+    fun replaceClip(old: Clip, uri: Uri, length: Long) {
+        val i = clips.indexOf(old)
+        if (i >= 0 && length > 0) edit(replace(i, old.copy(uri = uri, start = 0, end = length)), startOf(i))
+    }
+    fun setLayerFilter(filter: VideoFilter) = changeSelected { it.copy(filter = filter) }
+    fun setCrop(l: Float, t: Float, r: Float, b: Float) =
+        changeSelected { it.copy(cropLeft = l, cropTop = t, cropRight = r, cropBottom = b) }
+    fun setTime(start: Long, end: Long) = changeSelected {
+        it.copy(start = start, end = if (it.type == LayerType.Video) minOf(end, start + it.length) else end)
+    }
     var videoAspect by mutableFloatStateOf(9f / 16f)
 
     private var undoStack by mutableStateOf(listOf<Snapshot>())
@@ -100,6 +137,7 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
         player.setPlaybackSpeed(clip.speed)
         player.seekTo(i, ((position - startOf(i)) * clip.speed).toLong())
         audio.seekTo(position)
+        applyAudioVolumes()
     }
 
     fun seekToFraction(fraction: Float) = seekTo((duration * fraction.coerceIn(0f, 1f)).toLong())
@@ -108,6 +146,7 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
         val i = player.currentMediaItemIndex
         val clip = clips.getOrNull(i) ?: return
         position = (startOf(i) + (player.currentPosition / clip.speed).toLong()).coerceAtMost(duration)
+        applyAudioVolumes()
     }
 
     fun applySpeed() {
@@ -145,6 +184,24 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
         load(newClips, target)
     }
 
+    /** Reorder timeline clips while keeping the playhead on the same clip and offset. */
+    fun reorderClip(fromIndex: Int, toIndex: Int) {
+        if (fromIndex !in clips.indices || toIndex !in clips.indices || fromIndex == toIndex) return
+        val oldClips = clips
+        val activeIndex = currentIndex.coerceIn(oldClips.indices)
+        val activeClip = oldClips[activeIndex]
+        val offsetInActiveClip = (position - startOf(activeIndex)).coerceIn(0L, activeClip.length)
+        val reordered = oldClips.toMutableList().apply {
+            val moved = removeAt(fromIndex)
+            add(toIndex, moved)
+        }
+        val newActiveIndex = reordered.indexOf(activeClip)
+        val newPosition = reordered.take(newActiveIndex).sumOf { it.length } +
+            offsetInActiveClip.coerceAtMost(activeClip.length)
+        checkpoint()
+        load(reordered, newPosition)
+    }
+
     fun setFilter(filter: VideoFilter) = restyle { it.copy(filter = filter) }
     fun setEffect(effect: VideoEffect) = restyle { it.copy(effect = effect) }
 
@@ -165,6 +222,27 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
         selectedLayer = layer.id
     }
 
+    /** Adds an auto-caption as an ordinary editable/exportable text layer. */
+    fun addCaption(text: String, startMs: Long, endMs: Long) {
+        if (text.isBlank() || endMs <= startMs) return
+        checkpoint()
+        val layer = Layer(
+            id = nextId++, type = LayerType.Text, text = text,
+            x = 0f, y = 0.78f, scale = 1.15f, color = Color.White,
+            start = startMs.coerceAtLeast(0L), end = endMs.coerceAtMost(duration).coerceAtLeast(startMs + 1L),
+            font = 0, effect = TextEffect.Box
+        )
+        layers = layers + layer
+        selectedLayer = layer.id
+    }
+
+    fun updateLayerText(id: Long, text: String) {
+        if (text.isBlank() || layers.none { it.id == id && it.type == LayerType.Text }) return
+        checkpoint()
+        layers = layers.map { if (it.id == id) it.copy(text = text) else it }
+        selectedLayer = id
+    }
+
     private fun changeSelected(change: (Layer) -> Layer) {
         if (layers.none { it.id == selectedLayer }) return
         checkpoint()
@@ -172,7 +250,6 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
     }
 
     fun resizeLayer(factor: Float) = changeSelected { it.copy(scale = (it.scale * factor).coerceIn(.4f, 4f)) }
-    fun nextColor() = changeSelected { it.copy(color = textColors[(textColors.indexOf(it.color) + 1) % textColors.size]) }
 
     fun deleteLayer() {
         if (layers.none { it.id == selectedLayer }) return
@@ -196,6 +273,7 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
             audio.prepare()
             audio.seekTo(position)
         }
+        applyAudioVolumes()
     }
 
     fun setMusicTrack(uri: Uri?) {
@@ -206,10 +284,47 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
 
     fun toggleMute() {
         muted = !muted
-        player.volume = if (muted) 0f else 1f
+        applyAudioVolumes()
+    }
+
+    fun setVideoVolume(value: Float) {
+        videoVolume = value.coerceIn(0f, 1f)
+        applyAudioVolumes()
+    }
+
+    fun setMusicVolume(value: Float) {
+        musicVolume = value.coerceIn(0f, 1f)
+        applyAudioVolumes()
+    }
+
+    fun setFadeIn(value: Long) {
+        fadeInMs = value.coerceIn(0L, 10_000L)
+        applyAudioVolumes()
+    }
+
+    fun setFadeOut(value: Long) {
+        fadeOutMs = value.coerceIn(0L, 10_000L)
+        applyAudioVolumes()
+    }
+
+    private fun fadeFactor(timeMs: Long): Float {
+        if (duration <= 0L) return 1f
+        val fadeIn = fadeInMs.coerceAtMost(duration / 2)
+        val fadeOut = fadeOutMs.coerceAtMost(duration / 2)
+        val inGain = if (fadeIn > 0L) (timeMs.toFloat() / fadeIn).coerceIn(0f, 1f) else 1f
+        val remaining = duration - timeMs
+        val outGain = if (fadeOut > 0L) (remaining.toFloat() / fadeOut).coerceIn(0f, 1f) else 1f
+        return minOf(inGain, outGain)
+    }
+
+    private fun applyAudioVolumes() {
+        val fade = fadeFactor(position)
+        player.volume = if (muted) 0f else videoVolume * fade
+        audio.volume = musicVolume * fade
     }
 
     fun syncMusic(playing: Boolean) {
+        applyAudioVolumes()
         if (playing) {
             audio.seekTo(position)
             audio.play()
@@ -230,6 +345,84 @@ class VideoState(val player: ExoPlayer, private val audio: ExoPlayer) {
 
     fun addClip(uri: Uri, length: Long) {
         if (length > 0) edit(clips + Clip(uri, 0, length), duration)
+    }
+
+    /** Serialize the complete editable timeline for local draft autosave. */
+    fun projectJson(): String = JSONObject().apply {
+        put("version", 1)
+        put("ratio", ratio.name)
+        put("videoAspect", videoAspect.toDouble())
+        put("muted", muted)
+        put("videoVolume", videoVolume.toDouble())
+        put("musicVolume", musicVolume.toDouble())
+        put("fadeInMs", fadeInMs)
+        put("fadeOutMs", fadeOutMs)
+        put("position", position)
+        put("music", music?.toString() ?: JSONObject.NULL)
+        put("clips", JSONArray().apply {
+            clips.forEach { c -> put(JSONObject().apply {
+                put("uri", c.uri.toString()); put("start", c.start); put("end", c.end); put("speed", c.speed.toDouble())
+                put("filter", c.filter.label); put("effect", c.effect.name)
+            }) }
+        })
+        put("layers", JSONArray().apply {
+            layers.forEach { l -> put(JSONObject().apply {
+                put("id", l.id); put("type", l.type.name); put("text", l.text)
+                put("uri", l.uri?.toString() ?: JSONObject.NULL); put("x", l.x.toDouble()); put("y", l.y.toDouble())
+                put("scale", l.scale.toDouble()); put("color", l.color.toArgb()); put("start", l.start); put("end", l.end)
+                put("aspect", l.aspect.toDouble()); put("length", l.length); put("muted", l.muted)
+                put("font", l.font); put("effect", l.effect.name); put("filter", l.filter.label)
+                put("cropLeft", l.cropLeft.toDouble()); put("cropTop", l.cropTop.toDouble())
+                put("cropRight", l.cropRight.toDouble()); put("cropBottom", l.cropBottom.toDouble())
+            }) }
+        })
+    }.toString()
+
+    /** Restore a saved draft into the player and editor state. */
+    fun restoreProjectJson(json: String) {
+        val root = JSONObject(json)
+        val restoredClips = mutableListOf<Clip>()
+        val clipArray = root.optJSONArray("clips") ?: JSONArray()
+        for (i in 0 until clipArray.length()) {
+            val o = clipArray.optJSONObject(i) ?: continue
+            val uri = Uri.parse(o.optString("uri"))
+            val filter = VideoFilter.all.firstOrNull { it.label == o.optString("filter") } ?: VideoFilter.Original
+            val effect = runCatching { VideoEffect.valueOf(o.optString("effect")) }.getOrDefault(VideoEffect.None)
+            restoredClips += Clip(uri, o.optLong("start"), o.optLong("end"), o.optDouble("speed", 1.0).toFloat(), filter, effect)
+        }
+        val restoredLayers = mutableListOf<Layer>()
+        val layerArray = root.optJSONArray("layers") ?: JSONArray()
+        var maxId = -1L
+        for (i in 0 until layerArray.length()) {
+            val o = layerArray.optJSONObject(i) ?: continue
+            val id = o.optLong("id"); maxId = maxOf(maxId, id)
+            val type = runCatching { LayerType.valueOf(o.optString("type")) }.getOrDefault(LayerType.Text)
+            val uriText = o.optString("uri").takeUnless { it == "null" || it.isBlank() }
+            val filter = VideoFilter.all.firstOrNull { it.label == o.optString("filter") } ?: VideoFilter.Original
+            val effect = runCatching { TextEffect.valueOf(o.optString("effect")) }.getOrDefault(TextEffect.None)
+            restoredLayers += Layer(id, type, o.optString("text"), uriText?.let(Uri::parse),
+                o.optDouble("x").toFloat(), o.optDouble("y").toFloat(), o.optDouble("scale", 1.0).toFloat(),
+                color = Color(o.optInt("color", android.graphics.Color.WHITE)), start = o.optLong("start"), end = o.optLong("end", Long.MAX_VALUE),
+                aspect = o.optDouble("aspect", 1.0).toFloat(), length = o.optLong("length"), filter = filter,
+                muted = o.optBoolean("muted"), font = o.optInt("font"), effect = effect,
+                cropLeft = o.optDouble("cropLeft").toFloat(), cropTop = o.optDouble("cropTop").toFloat(),
+                cropRight = o.optDouble("cropRight").toFloat(), cropBottom = o.optDouble("cropBottom").toFloat())
+        }
+        ratio = runCatching { CanvasRatio.valueOf(root.optString("ratio")) }.getOrDefault(CanvasRatio.Portrait)
+        videoAspect = root.optDouble("videoAspect", 9.0 / 16.0).toFloat()
+        muted = root.optBoolean("muted")
+        videoVolume = root.optDouble("videoVolume", 1.0).toFloat().coerceIn(0f, 1f)
+        musicVolume = root.optDouble("musicVolume", 0.8).toFloat().coerceIn(0f, 1f)
+        fadeInMs = root.optLong("fadeInMs", 0L).coerceIn(0L, 10_000L)
+        fadeOutMs = root.optLong("fadeOutMs", 0L).coerceIn(0L, 10_000L)
+        layers = restoredLayers
+        selectedLayer = restoredLayers.lastOrNull()?.id
+        nextId = maxId + 1
+        val musicText = root.optString("music").takeUnless { it == "null" || it.isBlank() }
+        loadMusic(musicText?.let(Uri::parse))
+        undoStack = emptyList(); redoStack = emptyList()
+        load(restoredClips, root.optLong("position", 0L))
+        applyAudioVolumes()
     }
 
     fun undo() {
@@ -355,27 +548,31 @@ fun VideoPreview(video: VideoState, modifier: Modifier = Modifier) {
             factory = { context -> TextureView(context).also { video.player.setVideoTextureView(it) } },
             update = { view ->
                 view.setLayerPaint(Paint().apply {
-                    colorFilter = ColorMatrixColorFilter(clip.filter.matrix())
+                    colorFilter = ColorMatrixColorFilter(clip.filter.values())
                 })
-                val zoom = if (clip.effect == VideoEffect.Zoom) 1.25f else 1f
-                view.scaleX = if (clip.effect == VideoEffect.Mirror) -zoom else zoom
-                view.scaleY = zoom
+                val move = clip.effect.move(video.position)
+                view.scaleX = move.sx
+                view.scaleY = move.sy
+                view.rotation = move.rotation
+                view.translationX = move.shift * view.width / 2
             },
             onRelease = { video.player.clearVideoTextureView(it) },
             modifier = Modifier.aspectRatio(video.videoAspect)
         )
-        if (clip.effect == VideoEffect.Vignette) {
-            Box(Modifier.fillMaxSize().background(
-                Brush.radialGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .85f)))
-            ))
+        Canvas(Modifier.fillMaxSize()) {
+            val time = video.position
+            drawIntoCanvas { clip.effect.draw(it.nativeCanvas, size.width, size.height, time) }
         }
     }
 }
 
-/** Clips ki timeline: tap/drag se seek, zoom par playhead ke saath scroll */
+/** Timeline: tap to seek; long-press/drag a clip to change its order. */
 @Composable
 fun ClipTimeline(video: VideoState, zoom: Float, color: Color) {
     val scroll = rememberScrollState()
+    var dragFrom by remember { mutableIntStateOf(-1) }
+    var dragTo by remember { mutableIntStateOf(-1) }
+    var dragX by remember { mutableFloatStateOf(0f) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val total = maxWidth * zoom
         val totalPx = with(LocalDensity.current) { total.toPx() }
@@ -387,21 +584,57 @@ fun ClipTimeline(video: VideoState, zoom: Float, color: Color) {
             Box(
                 Modifier.width(total).fillMaxHeight()
                     .pointerInput(video, zoom) {
-                        detectTapGestures { video.seekToFraction(it.x / size.width) }
-                    }
-                    .pointerInput(video, zoom) {
-                        detectHorizontalDragGestures { change, _ ->
-                            video.seekToFraction(change.position.x / size.width)
+                        detectTapGestures { offset ->
+                            if (dragFrom < 0) video.seekToFraction(offset.x / size.width)
                         }
                     }
+                    .pointerInput(video.clips, zoom) {
+                        detectDragGestures(
+                            onDragStart = { offset ->
+                                val duration = video.duration.coerceAtLeast(1L).toFloat()
+                                val time = (offset.x / size.width).coerceIn(0f, 1f) * duration
+                                var accumulated = 0f
+                                dragFrom = video.clips.indexOfFirst { clip ->
+                                    accumulated += clip.length.toFloat()
+                                    time < accumulated
+                                }.let { if (it < 0) video.clips.lastIndex else it }
+                                dragTo = dragFrom
+                                dragX = offset.x
+                            },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                if (dragFrom >= 0 && video.duration > 0L) {
+                                    dragX = (dragX + amount.x).coerceIn(0f, size.width)
+                                    val targetTime = dragX / size.width * video.duration
+                                    var accumulated = 0f
+                                    dragTo = video.clips.indexOfFirst { clip ->
+                                        accumulated += clip.length.toFloat()
+                                        targetTime < accumulated
+                                    }.let { if (it < 0) video.clips.lastIndex else it }
+                                }
+                            },
+                            onDragEnd = {
+                                if (dragFrom >= 0 && dragTo >= 0) video.reorderClip(dragFrom, dragTo)
+                                dragFrom = -1
+                                dragTo = -1
+                            },
+                            onDragCancel = {
+                                dragFrom = -1
+                                dragTo = -1
+                            }
+                        )
+                    }
                     .drawBehind {
+                        if (video.duration <= 0L) return@drawBehind
                         var x = 0f
                         video.clips.forEachIndexed { i, clip ->
-                            val w = size.width * clip.length / video.duration.coerceAtLeast(1)
+                            val w = size.width * clip.length / video.duration.toFloat()
+                            val isDragged = i == dragFrom
+                            val isTarget = i == dragTo && dragFrom >= 0
                             drawRect(
-                                color.copy(alpha = if (i == video.currentIndex) .55f else .25f),
-                                topLeft = Offset(x + 2f, 0f),
-                                size = Size((w - 4f).coerceAtLeast(1f), size.height)
+                                color.copy(alpha = when { isDragged -> .9f; isTarget -> .55f; i == video.currentIndex -> .55f; else -> .25f }),
+                                topLeft = Offset(x + 2f, if (isDragged) 3f else 0f),
+                                size = Size((w - 4f).coerceAtLeast(1f), if (isDragged) size.height - 6f else size.height)
                             )
                             x += w
                         }
