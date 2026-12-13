@@ -152,7 +152,7 @@ fun exportVideo(context: Context, video: VideoState, settings: ExportSettings, o
         EditedMediaItem.Builder(media).setRemoveAudio(video.muted || video.videoVolume <= 0f)
             .setEffects(Effects(sound, visuals)).build()
     }
-    val sequences = mutableListOf(EditedMediaItemSequence(items))
+    val sequences = mutableListOf(EditedMediaItemSequence.withAudioAndVideoFrom(items))
     video.music?.let { uri ->
         if (video.musicVolume > 0f && video.duration > 0L) {
             val songItem = MediaItem.Builder().setUri(uri).setClippingConfiguration(
@@ -166,7 +166,7 @@ fun exportVideo(context: Context, video: VideoState, settings: ExportSettings, o
             }
             val song = EditedMediaItem.Builder(songItem).setRemoveVideo(true)
                 .setEffects(Effects(listOf(GainProcessor(gain.build())), emptyList())).build()
-            sequences += EditedMediaItemSequence(listOf(song), true)
+            sequences += EditedMediaItemSequence.withAudioFrom(listOf(song))
         }
     }
     sequences += overlaySounds(context, video.layers, video.duration)

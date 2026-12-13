@@ -604,7 +604,7 @@ fun ClipTimeline(video: VideoState, zoom: Float, color: Color) {
                             onDrag = { change, amount ->
                                 change.consume()
                                 if (dragFrom >= 0 && video.duration > 0L) {
-                                    dragX = (dragX + amount.x).coerceIn(0f, size.width)
+                                    dragX = (dragX + amount.x).coerceIn(0f, size.width.toFloat())
                                     val targetTime = dragX / size.width * video.duration
                                     var accumulated = 0f
                                     dragTo = video.clips.indexOfFirst { clip ->

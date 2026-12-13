@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.common.util.UnstableApi
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -45,6 +46,7 @@ private fun silence(context: Context, id: Long, ms: Long): File {
 }
 
 /** Har unmuted video overlay ki alag audio track */
+@OptIn(UnstableApi::class)
 fun overlaySounds(context: Context, layers: List<Layer>, total: Long): List<EditedMediaItemSequence> =
     layers.filter { it.type == LayerType.Video && !it.muted }.mapNotNull { layer ->
         val uri = layer.uri ?: return@mapNotNull null
@@ -58,5 +60,5 @@ fun overlaySounds(context: Context, layers: List<Layer>, total: Long): List<Edit
             .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionMs(play).build())
             .build()
         items += EditedMediaItem.Builder(media).setRemoveVideo(true).build()
-        EditedMediaItemSequence(items)
+        EditedMediaItemSequence.withAudioFrom(items)
     }
